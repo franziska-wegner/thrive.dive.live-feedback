@@ -53,6 +53,13 @@ issue states are not changed, and attachments are copied as links, not downloade
 Report text is quoted as data and never executed. Errors show only fixed operation
 names and HTTP status, never private API response bodies or identifiers.
 
+Oversized report/comment text is imported as a Unicode-safe quoted excerpt, clearly
+marked with a canonical link to the complete public source. Bodies stay within
+65,536 UTF-8 bytes, including metadata and existing notes outside the owned section;
+those notes are never truncated. Large source entries therefore do not block later
+reports or comments. If private notes leave no room even for metadata and the
+excerpt notice, reconciliation fails explicitly rather than removing notes.
+
 Live validation requires a reviewed, merged default-branch workflow and configured
 credentials. Unit tests are not evidence of a live import. Private coding needs a
 separate owner-applied internal approval; this workflow cannot approve it.

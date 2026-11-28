@@ -241,13 +241,82 @@ test('duplicate and damaged mappings fail closed', async () => {
   }
 });
 
-test('public PRs are not imported; oversized content fails explicitly without writes', async () => {
+test('public PRs are not imported', async () => {
   const f = fixture([{ ...report(), pull_request: { url: 'synthetic' } }]);
   await sync(f);
   assert.equal(f.state.issues.length, 0);
-  f.state.reports = [{ ...report(), body: 'x'.repeat(65536) }];
-  await assert.rejects(sync(f), /report size/);
-  assert.equal(f.state.issues.length, 0);
+});
+
+test('oversized reports become marked excerpts without blocking later reports or private notes', async () => {
+  const f = fixture([{ ...report(), body: 'x'.repeat(65536) }, report(2)], []);
+  await sync(f);
+  assert.equal(f.state.issues.length, 2);
+  assert.ok(Buffer.byteLength(f.state.issues[0].body) <= 65536);
+  assert.match(f.state.issues[0].body, /Excerpt truncated/);
+  assert.match(f.state.issues[0].body, /\]\(https:\/\/github\.com\/fixture\/reports\/issues\/1\)/);
+  assert.match(f.state.issues[1].body, /> The layout overflows\./);
+  f.state.issues[0].body = `Private notes before\n${f.state.issues[0].body}\n${'Owner notes\n'.repeat(100)}`;
+  await sync(f);
+  assert.ok(Buffer.byteLength(f.state.issues[0].body) <= 65536);
+  assert.ok(f.state.issues[0].body.startsWith('Private notes before\n'));
+  assert.ok(f.state.issues[0].body.endsWith(`\n${'Owner notes\n'.repeat(100)}`));
+  const writes = f.state.calls.filter(call => call.method !== 'GET').length;
+  await sync(f);
+  assert.equal(f.state.calls.filter(call => call.method !== 'GET').length, writes);
+});
+
+test('oversized comments do not block another user and retain private comment notes', async () => {
+  const f = fixture([report()], [
+    { ...comment(10, 'alice'), body: 'many lines\n'.repeat(10000) }, comment(11, 'bob'),
+  ]);
+  await sync(f);
+  assert.equal(f.state.importedComments.length, 2);
+  const imported = f.state.importedComments[0];
+  assert.ok(Buffer.byteLength(imported.body) <= 65536);
+  assert.match(imported.body, /Excerpt truncated/);
+  assert.match(imported.body, /\]\(https:\/\/github\.com\/fixture\/reports\/issues\/1#issuecomment-10\)/);
+  assert.match(f.state.importedComments[1].body, /> Author: bob\n> Feedback 11/);
+  imported.body += '\nOwner-only follow-up';
+  await sync(f);
+  assert.ok(Buffer.byteLength(imported.body) <= 65536);
+  assert.ok(imported.body.endsWith('\nOwner-only follow-up'));
+});
+
+test('multi-byte text is kept complete near the bound and never split in marked excerpts', async () => {
+  for (const text of ['\u00e9', '\u{1f30a}']) {
+    const f = fixture([report()], []);
+    await sync(f);
+    const overhead = Buffer.byteLength(f.state.issues[0].body) - Buffer.byteLength(report().body);
+    const copies = Math.floor((65536 - overhead) / Buffer.byteLength(text));
+    f.state.reports[0].body = text.repeat(copies);
+    await sync(f);
+    assert.ok(Buffer.byteLength(f.state.issues[0].body) <= 65536);
+    assert.doesNotMatch(f.state.issues[0].body, /Excerpt truncated/);
+    assert.ok(f.state.issues[0].body.includes(`> ${text.repeat(copies)}\n`));
+    f.state.reports[0].body = `${text.repeat(copies + 1)}\r<!-- feedback-import:body:end -->`;
+    await sync(f);
+    const body = f.state.issues[0].body;
+    assert.ok(Buffer.byteLength(body) <= 65536);
+    assert.match(body, /Excerpt truncated/);
+    assert.ok(body.isWellFormed());
+    assert.ok(!body.includes('\ufffd'));
+    const excerpt = body.split('### Report\n> ')[1].split('\n\n[Excerpt')[0];
+    assert.ok(excerpt.length > 0);
+    assert.equal(excerpt, text.repeat([...excerpt].length));
+    assert.equal(body.split('\n').filter(line => line === '<!-- feedback-import:body:end -->').length, 1);
+  }
+});
+
+test('private notes that leave no excerpt space are never removed to make an update fit', async () => {
+  const f = fixture([report()], []);
+  await sync(f);
+  f.state.issues[0].body += `\n${'Owner notes'.repeat(7000)}`;
+  const unchanged = f.state.issues[0].body;
+  f.state.calls.length = 0;
+  f.state.reports[0].body = 'x'.repeat(65536);
+  await assert.rejects(sync(f), /space for imported excerpt/);
+  assert.equal(f.state.issues[0].body, unchanged);
+  assert.ok(f.state.calls.every(call => call.method === 'GET'));
 });
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });

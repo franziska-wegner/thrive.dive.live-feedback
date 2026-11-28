@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 const API = 'https://api.github.com';
 const LABELS = ['external-feedback', 'needs-triage'];
 const END = '<!-- feedback-import:body:end -->';
+const MAX_BODY_BYTES = 65536;
 
 export class ImportError extends Error {
   constructor(operation, status) {
@@ -108,44 +109,64 @@ function quote(value) {
   return String(value ?? '').split(/\r\n|\r|\n/).map(line => `> ${line}`).join('\n');
 }
 
-function bounded(body, operation) {
-  check(Buffer.byteLength(body, 'utf8') <= 65536, operation);
-  return body;
+function excerptSection(prefix, value, sourceUrl, maxBytes) {
+  const quoted = quote(value);
+  const ending = `\n${END}`;
+  if (Buffer.byteLength(prefix + quoted + ending, 'utf8') <= maxBytes) {
+    return prefix + quoted + ending;
+  }
+  const notice = `\n\n[Excerpt truncated to fit the import limit. Read the complete public source.](${sourceUrl})${ending}`;
+  const budget = maxBytes - Buffer.byteLength(prefix + notice, 'utf8');
+  check(budget >= 0, 'space for imported excerpt');
+  const excerpt = [];
+  let bytes = 0;
+  // Iterating code points avoids splitting UTF-8 sequences or surrogate pairs.
+  for (const character of quoted) {
+    bytes += Buffer.byteLength(character, 'utf8');
+    if (bytes > budget) break;
+    excerpt.push(character);
+  }
+  return prefix + excerpt.join('') + notice;
 }
 
 function issueMarker(source, number) {
   return `<!-- feedback-import:v1:${source}#${number} -->`;
 }
 
-function ownedSection(source, issue) {
-  return bounded([
+function ownedSection(source, issue, maxBytes = MAX_BODY_BYTES) {
+  const sourceUrl = `https://github.com/${source}/issues/${issue.number}`;
+  const prefix = [
     issueMarker(source, issue.number), '## Public feedback', '',
-    `Source: https://github.com/${source}/issues/${issue.number}`, '',
+    `Source: ${sourceUrl}`, '',
     '### Reporter', quote(issue.user?.login ?? 'Unknown'), '',
     '### Title', quote(issue.title), '',
-    '### Report', quote(issue.body), END,
-  ].join('\n'), 'report size');
+    '### Report', '',
+  ].join('\n');
+  return excerptSection(prefix, issue.body, sourceUrl, maxBytes);
 }
 
-function replaceSection(body, marker, replacement) {
+function replaceSection(body, marker, render) {
   const lines = String(body ?? '').split('\n');
   const starts = lines.flatMap((line, index) => line.replace(/\r$/, '') === marker ? [index] : []);
   const ends = lines.flatMap((line, index) => line.replace(/\r$/, '') === END ? [index] : []);
   check(starts.length === 1 && ends.length === 1 && ends[0] > starts[0], 'mapping integrity');
-  return bounded([...lines.slice(0, starts[0]), replacement, ...lines.slice(ends[0] + 1)].join('\n'),
-    'report size');
+  const before = starts[0] ? `${lines.slice(0, starts[0]).join('\n')}\n` : '';
+  const after = ends[0] < lines.length - 1 ? `\n${lines.slice(ends[0] + 1).join('\n')}` : '';
+  return before + render(MAX_BODY_BYTES - Buffer.byteLength(before + after, 'utf8')) + after;
 }
 
 function commentMarker(source, number, id) {
   return `<!-- feedback-comment:v1:${source}#${number}:${id} -->`;
 }
 
-function commentBody(source, number, comment) {
-  return bounded([
+function commentBody(source, number, comment, maxBytes = MAX_BODY_BYTES) {
+  const sourceUrl = `https://github.com/${source}/issues/${number}#issuecomment-${comment.id}`;
+  const prefix = [
     commentMarker(source, number, comment.id),
-    `Public comment: https://github.com/${source}/issues/${number}#issuecomment-${comment.id}`, '',
-    quote(`Author: ${comment.user?.login ?? 'Unknown'}`), quote(comment.body), END,
-  ].join('\n'), 'comment size');
+    `Public comment: ${sourceUrl}`, '',
+    quote(`Author: ${comment.user?.login ?? 'Unknown'}`), '',
+  ].join('\n');
+  return excerptSection(prefix, comment.body, sourceUrl, maxBytes);
 }
 
 function indexMarkers(items, prefix) {
@@ -185,12 +206,11 @@ export async function reconcile(config, sourceClient, targetClient) {
   for (const report of publicIssues) {
     if (report.pull_request) continue;
     check(Number.isSafeInteger(report.number) && report.number > 0, 'public issue shape');
-    const section = ownedSection(config.source, report);
     let imported = imports.get(report.number);
     if (!imported) {
       imported = await targetClient.request('POST', `${targetRoot}/issues`, {
         title: `[External feedback #${report.number}] ${report.title ?? ''}`.slice(0, 256),
-        body: section, labels: LABELS,
+        body: ownedSection(config.source, report), labels: LABELS,
       }, 'issue creation');
       check(Number.isSafeInteger(imported?.number) && imported.number > 0, 'issue creation');
       imports.set(report.number, imported);
@@ -198,7 +218,8 @@ export async function reconcile(config, sourceClient, targetClient) {
       // GitHub body updates are not atomic merges; minimize the maintainer-edit window.
       imported = await targetClient.request('GET', `${targetRoot}/issues/${imported.number}`,
         undefined, 'imported issue read');
-      const updated = replaceSection(imported.body, issueMarker(config.source, report.number), section);
+      const updated = replaceSection(imported.body, issueMarker(config.source, report.number),
+        maxBytes => ownedSection(config.source, report, maxBytes));
       if (updated !== imported.body) {
         await targetClient.request('PATCH', `${targetRoot}/issues/${imported.number}`,
           { body: updated }, 'issue update');
@@ -212,17 +233,18 @@ export async function reconcile(config, sourceClient, targetClient) {
       `<!-- feedback-comment:v1:${config.source}#${report.number}:`);
     for (const comment of publicComments) {
       check(Number.isSafeInteger(comment.id) && comment.id > 0, 'public comment shape');
-      const body = commentBody(config.source, report.number, comment);
       const previous = comments.get(comment.id);
       if (!previous) {
         const created = await targetClient.request('POST',
-          `${targetRoot}/issues/${imported.number}/comments`, { body }, 'comment creation');
+          `${targetRoot}/issues/${imported.number}/comments`,
+          { body: commentBody(config.source, report.number, comment) }, 'comment creation');
         comments.set(comment.id, created);
       } else {
         const current = await targetClient.request('GET', `${targetRoot}/issues/comments/${previous.id}`,
           undefined, 'imported comment read');
         const updated = replaceSection(current.body,
-          commentMarker(config.source, report.number, comment.id), body);
+          commentMarker(config.source, report.number, comment.id),
+          maxBytes => commentBody(config.source, report.number, comment, maxBytes));
         if (updated !== current.body) {
           await targetClient.request('PATCH', `${targetRoot}/issues/comments/${previous.id}`,
             { body: updated }, 'comment update');
